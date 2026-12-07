@@ -882,9 +882,9 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         # NOTE: the inventory report logic is experimental.
         inventory_report_info = kwargs.get("inventory_report_info", None)
 
-        # Only attempt to list from the cache when the user does not use
-        # the inventory report service.
-        if not inventory_report_info:
+        # Only attempt to list from the cache when listing live objects
+        # without the inventory report service.
+        if not inventory_report_info and not versions:
             try:
                 clisting = self._ls_from_cache(path)
                 hassubdirs = clisting and any(
@@ -928,9 +928,8 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
 
         max_results = kwargs.get("max_results")
 
-        # Don't cache prefixed/partial listings, in addition to
-        # not using the inventory report service to do listing directly.
-        if not prefix and not use_snapshot_listing and not max_results:
+        # Don't cache prefixed, partial, snapshot, or multi-version listings.
+        if not prefix and not use_snapshot_listing and not max_results and not versions:
             self.dircache[path] = out
         return out
 
@@ -1519,46 +1518,102 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
     async def _cat_file_concurrent(
         self, path, start=None, end=None, concurrency=DEFAULT_CONCURRENCY, **kwargs
     ):
-        """Concurrent fetch of file data"""
+        """Fetch file data in parallel byte ranges."""
         if is_empty_range(start, end):
             return b""
-        if start is None:
-            start = 0
-        if start < 0 or end is None or end < 0:
-            info_kwargs = (
-                {"generation": kwargs["generation"]}
-                if kwargs.get("generation") is not None
-                else {}
-            )
-            size = (await self._info(path, **info_kwargs))["size"]
-            start, end, _ = slice(start, end).indices(size)
-        if start >= end:
-            return b""
-
-        ranges = split_range(
-            end - start, concurrency, self.MIN_CHUNK_SIZE_FOR_CONCURRENCY
-        )
-        if len(ranges) == 1:
-            return await self._cat_file_sequential(path, start=start, end=end, **kwargs)
-
-        tasks = [
-            asyncio.create_task(
-                self._cat_file_sequential(
-                    path, start=start + offset, end=start + offset + size, **kwargs
+        if (
+            start is not None
+            and start < 0
+            and end is None
+            and len(
+                split_range(
+                    -start, min(concurrency, 2), self.MIN_CHUNK_SIZE_FOR_CONCURRENCY
                 )
             )
-            for offset, size in ranges
-        ]
+            == 1
+        ):
+            try:
+                return await self._cat_file_sequential(
+                    path, start=start, end=None, **kwargs
+                )
+            except HttpError as exc:
+                if exc.code == 416:
+                    return b""
+                raise
+        orig_start = 0 if start is None else start
+        orig_end = end
+        for attempt in range(2):
+            start = orig_start
+            end = orig_end
+            generation = None
+            pinned_generation = None
+            has_negative_bound = start < 0 or (end is not None and end < 0)
+            # Explicit slices skip metadata lookups and rely on caller-set versions.
+            if has_negative_bound or end is None:
+                generation = _coalesce_generation(
+                    kwargs.get("generation"), self.split_path(path)[2]
+                )
+                info_kwargs = (
+                    {"generation": generation} if generation is not None else {}
+                )
+                details = await self._info(path, **info_kwargs)
+                # Keep range fetches on one version (cached snapshot if versioned).
+                if generation is None and details.get("generation"):
+                    pinned_generation = details["generation"]
+                start, end, _ = slice(start, end).indices(details["size"])
+            if start >= end:
+                return b""
 
-        try:
-            results = await asyncio.gather(*tasks)
-            return b"".join(results)
-        except BaseException:
-            for t in tasks:
-                if not t.done():
-                    t.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            raise
+            ranges = split_range(
+                end - start, concurrency, self.MIN_CHUNK_SIZE_FOR_CONCURRENCY
+            )
+            if (
+                len(ranges) == 1
+                and not has_negative_bound
+                and orig_end is None
+                and generation is None
+            ):
+                return await self._cat_file_sequential(
+                    path, start=start if start > 0 else None, end=None, **kwargs
+                )
+            fetch_kwargs = (
+                {**kwargs, "generation": pinned_generation}
+                if pinned_generation is not None
+                else kwargs
+            )
+            try:
+                if len(ranges) == 1:
+                    return await self._cat_file_sequential(
+                        path, start=start, end=end, **fetch_kwargs
+                    )
+                tasks = [
+                    asyncio.create_task(
+                        self._cat_file_sequential(
+                            path,
+                            start=start + offset,
+                            end=start + offset + size,
+                            **fetch_kwargs,
+                        )
+                    )
+                    for offset, size in ranges
+                ]
+                try:
+                    return b"".join(await asyncio.gather(*tasks))
+                except BaseException:
+                    for t in tasks:
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    raise
+            except FileNotFoundError:
+                if pinned_generation is not None:
+                    # Evict stale listings on 404 and retry once against live state.
+                    self.dircache.pop(
+                        self._parent(self._strip_protocol(path).rstrip("/")), None
+                    )
+                    if attempt == 0:
+                        continue
+                raise
 
     async def _cat_file(self, path, start=None, end=None, **kwargs):
         """Simple one-shot, or concurrent get of file data"""
@@ -2196,12 +2251,13 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                 o for o in objects if o["name"].startswith(path2) or o["name"] == path
             ]
 
-        dirs = self._get_dirs_and_update_cache(
-            path, objects, prefix=prefix, update_cache=update_cache
-        )
-
-        if withdirs:
-            objects = sorted(objects + list(dirs.values()), key=lambda x: x["name"])
+        should_update_cache = bool(update_cache and not versions and not prefix)
+        if withdirs or should_update_cache:
+            dirs = self._get_dirs_and_update_cache(
+                path, objects, prefix=prefix, update_cache=should_update_cache
+            )
+            if withdirs:
+                objects = sorted(objects + list(dirs.values()), key=lambda x: x["name"])
 
         if maxdepth:
             # Filter returned objects based on requested maxdepth
@@ -2210,11 +2266,21 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
 
         if detail:
             if versions:
-                return {f"{o['name']}#{o['generation']}": o for o in objects}
+                return {
+                    (
+                        f"{o['name']}#{o['generation']}"
+                        if "generation" in o
+                        else o["name"]
+                    ): o
+                    for o in objects
+                }
             return {o["name"]: o for o in objects}
 
         if versions:
-            return [f"{o['name']}#{o['generation']}" for o in objects]
+            return [
+                f"{o['name']}#{o['generation']}" if "generation" in o else o["name"]
+                for o in objects
+            ]
         return [o["name"] for o in objects]
 
     def _get_dirs_and_update_cache(self, path, objects, prefix="", update_cache=True):
@@ -2306,7 +2372,8 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
     async def _get_file_request(
         self, rpath, lpath, *args, headers=None, callback=None, **kwargs
     ):
-        rpath = self.url(rpath)
+        generation = kwargs.pop("generation", None)
+        rpath = self.url(rpath, generation=generation)
         consistency = kwargs.pop("consistency", self.consistency)
         callback = callback or NoOpCallback()
         await self._set_session()
@@ -2677,8 +2744,14 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
             explicit ``client``'s credentials, or otherwise the filesystem's
             credentials) are ``None`` or ``AnonymousCredentials`` and
             ``service_account_email`` and ``access_token`` are not both
-            provided.
+            provided, or if ``generation`` is invalid or conflicts with a
+            generation embedded in ``path``.
         """
+        bucket_name, object_key, path_generation = self.split_path(path)
+        generation = _coalesce_generation(
+            kwargs.pop("generation", None), path_generation
+        )
+
         from google.auth.credentials import AnonymousCredentials, Signing
         from google.cloud import storage
 
@@ -2732,9 +2805,8 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
 
         client = storage.Client(credentials=client_credentials, project=self.project)
 
-        bucket, key, generation = self.split_path(path)
-        bucket = client.bucket(bucket)
-        blob = bucket.blob(key)
+        bucket = client.bucket(bucket_name)
+        blob = bucket.blob(object_key)
 
         return blob.generate_signed_url(
             expiration=timedelta(seconds=expiration),

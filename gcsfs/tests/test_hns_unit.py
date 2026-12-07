@@ -2444,6 +2444,7 @@ class TestExtendedGcsFileSystemFind:
             mocks["control_client"].list_folders.return_value = AsyncIter(mock_folders)
             result = gcs_hns.find(base_path, withdirs=True, versions=True)
 
+            assert base_path not in gcs_hns.dircache
             assert len(result) == 7
             assert base_path in result
             assert file1_path in result  # The unversioned path
@@ -2467,6 +2468,46 @@ class TestExtendedGcsFileSystemFind:
             mocks["control_client"].list_folders.assert_called_once_with(
                 request=expected_request, retry=mock.ANY, timeout=mock.ANY
             )
+
+    @pytest.mark.parametrize(
+        "find_kwargs, expected",
+        [
+            pytest.param(
+                {"versions": True},
+                [f"{TEST_HNS_BUCKET}/find_test/file1.txt#v1"],
+                id="versions",
+            ),
+            pytest.param(
+                {"prefix": "file1"},
+                [f"{TEST_HNS_BUCKET}/find_test/file1.txt"],
+                id="prefix",
+            ),
+        ],
+    )
+    def test_hns_find_skips_list_folders_when_uncached_without_dirs(
+        self, gcs_hns, gcs_hns_mocks, find_kwargs, expected
+    ):
+        """Skip list_folders RPCs when withdirs is False and caching is bypassed."""
+        base_path = f"{TEST_HNS_BUCKET}/find_test"
+        file1_path = f"{base_path}/file1.txt"
+        mock_files = (
+            {
+                f"{file1_path}#v1": {
+                    "name": file1_path,
+                    "type": "file",
+                    "generation": "v1",
+                }
+            }
+            if find_kwargs.get("versions")
+            else {file1_path: {"name": file1_path, "type": "file", "size": 10}}
+        )
+        with gcs_hns_mocks(layouts.STANDARD_HIERARCHICAL, gcs_hns) as mocks:
+            mocks["super_find"].return_value = mock_files
+            result = gcs_hns.find(base_path, withdirs=False, **find_kwargs)
+
+            assert result == expected
+            assert base_path not in gcs_hns.dircache
+            mocks["control_client"].list_folders.assert_not_called()
 
     def test_hns_find_partial_prefix(self, gcs_hns, gcs_hns_mocks):
         """Test find with a partial folder prefix (Issue #830)."""

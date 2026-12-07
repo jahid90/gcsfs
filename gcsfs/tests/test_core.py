@@ -6055,3 +6055,416 @@ def test_cat_file_negative_offsets_with_pinned_generation_differing_live_size(
             fs.cat_file(path, start=-4, concurrency=concurrency, generation="111")
             == v1[-4:]
         )
+
+
+def test_cat_file_single_chunk_suffix_skips_info_and_rejects_conflict(monkeypatch):
+    """Single-chunk concurrent suffix reads (< 2x MIN_CHUNK) skip _info, map 416 to b'', and reject conflicts."""
+    # An http:// endpoint skips the gRPC bucket-layout lookup, which is not mocked.
+    fs = GCSFileSystem(
+        token="anon",
+        endpoint_url="http://localhost:4443",
+        version_aware=True,
+        skip_instance_cache=True,
+    )
+    monkeypatch.setattr(fs, "MIN_CHUNK_SIZE_FOR_CONCURRENCY", 5)
+    versions = {"100": b"0123456789abcdefghij", "200": b"xyz"}
+    calls = []
+
+    async def fake_call(method, url_or_tmpl, *args, **kwargs):
+        calls.append((url_or_tmpl, kwargs))
+        assert (
+            url_or_tmpl != "b/{}/o/{}"
+        ), "single-chunk suffix read must not call _info"
+        if "/o/empty" in url_or_tmpl:
+            raise HttpError({"code": 416, "message": "Request range not satisfiable"})
+        gen = parse_qs(urlparse(url_or_tmpl).query)["generation"][0]
+        data = versions[gen]
+        _, end_s = kwargs["headers"]["Range"].removeprefix("bytes=").split("-", 1)
+        return {}, data[-int(end_s) :]
+
+    with mock.patch.object(fs, "_call", side_effect=fake_call):
+        # Covers 1x < -start < 2x MIN_CHUNK (9 bytes with MIN_CHUNK=5).
+        assert (
+            fs.cat_file(
+                "bucket/file",
+                start=-9,
+                end=None,
+                generation="100",
+                concurrency=4,
+            )
+            == b"bcdefghij"
+        )
+        assert len(calls) == 1
+        assert "generation=100" in calls[0][0]
+        assert calls[0][1]["headers"]["Range"] == "bytes=-9"
+
+        assert fs.cat_file("bucket/empty", start=-9, end=None, concurrency=4) == b""
+
+        calls.clear()
+        with pytest.raises(ValueError, match="Cannot coalesce generations"):
+            fs.cat_file(
+                "bucket/file#100",
+                start=-9,
+                end=None,
+                generation="200",
+                concurrency=4,
+            )
+        assert calls == []
+
+
+def test_cat_file_concurrent_unpinned_locks_generation_across_chunks(monkeypatch):
+    """Unpinned multi-chunk cat_file pins the generation from _info to prevent mixed bytes."""
+    # An http:// endpoint skips the gRPC bucket-layout lookup, which is not mocked.
+    fs = GCSFileSystem(
+        token="anon", endpoint_url="http://localhost:4443", skip_instance_cache=True
+    )
+    monkeypatch.setattr(fs, "MIN_CHUNK_SIZE_FOR_CONCURRENCY", 5)
+    versions = {"100": b"0123456789ab"}
+    live_gen = "100"
+    include_gen = True
+    chunk_urls = []
+
+    async def fake_call(method, url_or_tmpl, *args, **kwargs):
+        nonlocal live_gen
+        if url_or_tmpl == "b/{}/o":
+            return {"items": []}
+        if url_or_tmpl == "b/{}/o/{}":
+            meta = {"name": "file", "size": str(len(versions[live_gen]))}
+            if include_gen:
+                meta["generation"] = live_gen
+            versions["200"] = b"NEW-200-DATA"
+            live_gen = "200"
+            return meta
+        chunk_urls.append(url_or_tmpl)
+        qs = parse_qs(urlparse(url_or_tmpl).query)
+        gen = qs.get("generation", [live_gen])[0]
+        start_s, end_s = kwargs["headers"]["Range"].removeprefix("bytes=").split("-", 1)
+        return {}, versions[gen][int(start_s) : int(end_s) + 1]
+
+    with (
+        mock.patch.object(fs, "_call", side_effect=fake_call),
+        mock.patch.object(fs, "_info", wraps=fs._info) as spy_info,
+    ):
+        assert fs.cat_file("bucket/file", concurrency=4) == b"0123456789ab"
+        assert spy_info.await_count == 1
+        assert len(chunk_urls) > 1
+        assert all("generation=100" in u for u in chunk_urls)
+
+        include_gen = False
+        chunk_urls.clear()
+        assert fs.cat_file("bucket/file", concurrency=4) == b"NEW-200-DATA"
+        assert len(chunk_urls) > 1
+        assert all("generation=" not in u for u in chunk_urls)
+
+
+def test_get_file_request_coalesces_generation_without_duplicate_param(tmp_path):
+    """Single-stream get_file folds generation= into the URL once and rejects conflicts."""
+    # An http:// endpoint skips the gRPC bucket-layout lookup, which is not mocked.
+    fs = GCSFileSystem(
+        token="anon",
+        endpoint_url="http://localhost:4443",
+        version_aware=True,
+        skip_instance_cache=True,
+    )
+    requests_seen = []
+
+    class _FakeContent:
+        """Minimal async stream yielding one fixed payload chunk then EOF."""
+
+        def __init__(self, payload):
+            self._chunks = [payload, b""]
+
+        async def read(self, _n):
+            return self._chunks.pop(0)
+
+    class _FakeResponse:
+        """Minimal 200 OK response context manager exposing _FakeContent."""
+
+        status = 200
+        request_info = None
+
+        def __init__(self, payload):
+            self.headers = {"content-length": str(len(payload))}
+            self.content = _FakeContent(payload)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        requests_seen.append((url, dict(params or {})))
+        return _FakeResponse(b"pinned")
+
+    fs._session = mock.Mock(get=fake_get)
+    out_path = tmp_path / "out.bin"
+
+    fs.get_file(
+        "bucket/file#123",
+        str(out_path),
+        concurrency=1,
+        generation=123,
+        consistency="none",
+    )
+    assert out_path.read_bytes() == b"pinned"
+    assert requests_seen[-1][0].endswith(
+        "/download/storage/v1/b/bucket/o/file?alt=media&generation=123"
+    )
+    assert "generation" not in requests_seen[-1][1]
+
+    fs.get_file(
+        "bucket/file",
+        str(out_path),
+        headers={"X-Test": "1"},
+        generation="123",
+        consistency="none",
+    )
+    assert requests_seen[-1][0].endswith(
+        "/download/storage/v1/b/bucket/o/file?alt=media&generation=123"
+    )
+    assert "generation" not in requests_seen[-1][1]
+
+    with pytest.raises(ValueError, match="Cannot coalesce generations"):
+        fs.get_file("bucket/file#123", str(out_path), concurrency=1, generation="456")
+
+
+def _make_stale_cache_overwrite_fs(monkeypatch):
+    """Build a GCSFileSystem with stale dircache gen 100 and live gen 200 mocks."""
+    # An http:// endpoint skips the gRPC bucket-layout lookup, which is not mocked.
+    fs = GCSFileSystem(
+        token="anon", endpoint_url="http://localhost:4443", skip_instance_cache=True
+    )
+    monkeypatch.setattr(fs, "MIN_CHUNK_SIZE_FOR_CONCURRENCY", 5)
+    fs.dircache["bucket"] = [
+        {"name": "bucket/small", "size": 4, "type": "file", "generation": "100"},
+        {"name": "bucket/big", "size": 12, "type": "file", "generation": "100"},
+    ]
+    live_data = {"small": b"NEW-LONGER", "big": b"B" * 14}
+    seen_requests = []
+
+    async def fake_call(method, url_or_tmpl, *args, **kwargs):
+        if url_or_tmpl == "b/{}/o":
+            return {"items": []}
+        if url_or_tmpl == "b/{}/o/{}":
+            key = args[1]
+            return {
+                "name": key,
+                "size": str(len(live_data[key])),
+                "generation": "200",
+            }
+        seen_requests.append((url_or_tmpl, kwargs.get("headers") or {}))
+        qs = parse_qs(urlparse(url_or_tmpl).query)
+        if qs.get("generation") == ["100"]:
+            raise FileNotFoundError(url_or_tmpl)
+        name = "small" if "/o/small" in url_or_tmpl else "big"
+        data = live_data[name]
+        rng = (kwargs.get("headers") or {}).get("Range")
+        if not rng:
+            return {}, data
+        start_s, end_s = rng.removeprefix("bytes=").split("-", 1)
+        if not end_s:
+            return {}, data[int(start_s) :]
+        return {}, data[int(start_s) : int(end_s) + 1]
+
+    return fs, seen_requests, fake_call
+
+
+def test_cat_file_concurrent_single_chunk_open_read_stays_unpinned_on_stale_cache(
+    monkeypatch,
+):
+    """Unpinned single-chunk open-ended concurrent reads return live bytes on stale cache."""
+    fs, seen_requests, fake_call = _make_stale_cache_overwrite_fs(monkeypatch)
+    with mock.patch.object(fs, "_call", side_effect=fake_call):
+        assert fs.cat_file("bucket/small", concurrency=4) == b"NEW-LONGER"
+        assert "generation=" not in seen_requests[-1][0]
+        assert seen_requests[-1][1] == {}
+
+        assert fs.cat_file("bucket/small", start=2, concurrency=4) == b"W-LONGER"
+        assert "generation=" not in seen_requests[-1][0]
+        assert seen_requests[-1][1] == {"Range": "bytes=2-"}
+
+
+@pytest.mark.parametrize(
+    "path, start, end, expected",
+    [
+        pytest.param("bucket/small", -3, -1, b"GE", id="negative-slice"),
+        pytest.param("gs://bucket/big", None, None, b"B" * 14, id="multi-chunk"),
+    ],
+)
+def test_cat_file_concurrent_stale_cache_pinned_404_evicts_and_retries_once(
+    monkeypatch, path, start, end, expected
+):
+    """Auto-pinned 404s evict stale listings and retry once; explicit pins do not."""
+    fs, seen_requests, fake_call = _make_stale_cache_overwrite_fs(monkeypatch)
+    with mock.patch.object(fs, "_call", side_effect=fake_call):
+        assert fs.cat_file(path, start=start, end=end, concurrency=4) == expected
+        assert "bucket" not in fs.dircache
+        assert any("generation=100" in url for url, _ in seen_requests)
+        gen200_urls = [url for url, _ in seen_requests if "generation=200" in url]
+        assert len(gen200_urls) == (2 if path.endswith("/big") else 1)
+
+        # Explicit caller-pinned generation raises without evicting dircache or retrying.
+        seen_requests.clear()
+        fs.dircache["bucket"] = [
+            {"name": "bucket/big", "size": 12, "type": "file", "generation": "100"},
+        ]
+        with pytest.raises(FileNotFoundError):
+            fs.cat_file("bucket/big", generation="100", concurrency=4)
+        assert "bucket" in fs.dircache
+        assert all("generation=100" in url for url, _ in seen_requests)
+
+
+def test_cat_file_concurrent_auto_pinned_404_retry_is_bounded(monkeypatch):
+    """Repeated auto-pinned 404s stop after one cache-evicting retry."""
+    fs = GCSFileSystem(
+        token="anon", endpoint_url="http://localhost:4443", skip_instance_cache=True
+    )
+    monkeypatch.setattr(fs, "MIN_CHUNK_SIZE_FOR_CONCURRENCY", 5)
+    fs.dircache["bucket"] = [
+        {"name": "bucket/big", "size": 12, "type": "file", "generation": "100"},
+    ]
+    seen_gens = []
+
+    async def fake_call(method, url_or_tmpl, *args, **kwargs):
+        if url_or_tmpl == "b/{}/o":
+            return {"items": []}
+        if url_or_tmpl == "b/{}/o/{}":
+            return {"name": "big", "size": "12", "generation": "200"}
+        seen_gens.append(parse_qs(urlparse(url_or_tmpl).query)["generation"][0])
+        raise FileNotFoundError(url_or_tmpl)
+
+    with (
+        mock.patch.object(fs, "_call", side_effect=fake_call),
+        mock.patch.object(fs, "_info", wraps=fs._info) as spy_info,
+    ):
+        with pytest.raises(FileNotFoundError):
+            fs.cat_file("bucket/big", concurrency=4)
+        assert "bucket" not in fs.dircache
+        assert spy_info.await_count == 2
+        assert "100" in seen_gens and "200" in seen_gens
+        assert set(seen_gens) == {"100", "200"}
+
+
+def test_versioned_ls_and_find_skip_dircache():
+    """Multi-version ls/find listings do not populate dircache with noncurrent entries."""
+    # An http:// endpoint skips the gRPC bucket-layout lookup, which is not mocked.
+    fs = GCSFileSystem(
+        token="anon", endpoint_url="http://localhost:4443", skip_instance_cache=True
+    )
+    items = [
+        {"name": "bucket/dir/file", "size": 2, "type": "file", "generation": "100"},
+        {"name": "bucket/dir/file", "size": 2, "type": "file", "generation": "200"},
+    ]
+
+    async def fake_do_list_objects(*args, **kwargs):
+        return list(items) if kwargs.get("versions") else [items[1]], []
+
+    with mock.patch.object(fs, "_do_list_objects", side_effect=fake_do_list_objects):
+        assert fs.ls("bucket/dir", versions=True) == [
+            "bucket/dir/file#100",
+            "bucket/dir/file#200",
+        ]
+        assert "bucket/dir" not in fs.dircache
+
+        # Warm live listing cache must not hide noncurrent versions on versions=True.
+        fs.dircache["bucket/dir"] = [items[1]]
+        assert fs.ls("bucket/dir", versions=True) == [
+            "bucket/dir/file#100",
+            "bucket/dir/file#200",
+        ]
+        assert fs.dircache["bucket/dir"] == [items[1]]
+        fs.dircache.clear()
+
+        with mock.patch.object(
+            fs, "_get_dirs_and_update_cache", wraps=fs._get_dirs_and_update_cache
+        ) as spy_cache:
+            assert fs.find("bucket/dir", versions=True) == [
+                "bucket/dir/file#100",
+                "bucket/dir/file#200",
+            ]
+            assert "bucket/dir" not in fs.dircache
+            spy_cache.assert_not_called()
+
+            assert fs.find("bucket/dir", prefix="fi") == ["bucket/dir/file"]
+            assert "bucket/dir" not in fs.dircache
+            spy_cache.assert_not_called()
+
+            assert fs.find("bucket/dir", withdirs=True, versions=True) == [
+                "bucket/dir",
+                "bucket/dir/file#100",
+                "bucket/dir/file#200",
+            ]
+            assert list(
+                fs.find("bucket/dir", withdirs=True, versions=True, detail=True)
+            ) == [
+                "bucket/dir",
+                "bucket/dir/file#100",
+                "bucket/dir/file#200",
+            ]
+            assert "bucket/dir" not in fs.dircache
+
+
+def test_cat_file_concurrent_bounded_conflicting_generation_raises_before_io():
+    """Bounded concurrent reads skip _info and reject conflicting generations before I/O."""
+    # An http:// endpoint skips the gRPC bucket-layout lookup, which is not mocked.
+    fs = GCSFileSystem(
+        token="anon",
+        endpoint_url="http://localhost:4443",
+        version_aware=True,
+        skip_instance_cache=True,
+    )
+    calls = []
+
+    async def fake_call(method, url_or_tmpl, *args, **kwargs):
+        calls.append((url_or_tmpl, kwargs))
+        return {}, b"abcd"
+
+    with (
+        mock.patch.object(fs, "_call", side_effect=fake_call),
+        mock.patch.object(fs, "_info", wraps=fs._info) as spy_info,
+    ):
+        assert fs.cat_file("bucket/file", start=0, end=4, concurrency=4) == b"abcd"
+        assert spy_info.await_count == 0
+
+        calls.clear()
+        with pytest.raises(ValueError, match="Cannot coalesce generations"):
+            fs.cat_file(
+                "bucket/file#100",
+                start=0,
+                end=4,
+                generation="200",
+                concurrency=4,
+            )
+        assert calls == []
+
+
+def test_sign_accepts_and_coalesces_generation_kwarg(monkeypatch):
+    """sign() accepts generation= without keyword collision and validates before I/O."""
+    from google.cloud import storage
+
+    blob = _fake_storage_client(monkeypatch)
+    fs = GCSFileSystem(
+        token=FAKE_SERVICE_ACCOUNT_FILE,
+        endpoint_url="http://localhost:4443",
+        version_aware=True,
+        skip_instance_cache=True,
+    )
+
+    fs.sign("bucket/file", expiration=60, generation="123")
+    storage.Client.return_value.bucket.assert_called_with("bucket")
+    storage.Client.return_value.bucket.return_value.blob.assert_called_with("file")
+    assert blob.generate_signed_url.call_args.kwargs["generation"] == "123"
+
+    fs.sign("bucket/file#123", expiration=60, generation=123)
+    assert blob.generate_signed_url.call_args.kwargs["generation"] == 123
+
+    # Keyless credentials should not trigger refresh RPC or client setup on conflict.
+    storage.Client.reset_mock()
+    keyless_creds = mock.Mock()
+    keyless_creds.credentials = object()
+    monkeypatch.setattr(fs, "credentials", keyless_creds)
+    with pytest.raises(ValueError, match="Cannot coalesce generations"):
+        fs.sign("bucket/file#123", expiration=60, generation="456")
+    keyless_creds.maybe_refresh.assert_not_called()
+    storage.Client.assert_not_called()

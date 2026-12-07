@@ -2819,23 +2819,30 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
             )
         )
 
-        # 2. Fetch all folders recursively. This is necessary to find all folders,
-        # especially empty ones.
-        folders_task = asyncio.create_task(
-            self._get_all_folders(path, bucket, prefix=prefix)
-        )
-        # 3. Run tasks concurrently and merge results.
-        files_result, folders_result = await asyncio.gather(files_task, folders_task)
-
-        # Always update the cache with both files and folders for consistency.
-        cacheable_objects = list(files_result.values()) + folders_result
-        self._get_dirs_and_update_cache(path, cacheable_objects, prefix=prefix)
-
-        if not withdirs:
-            # If not including directories, the final output should only contain files.
-            all_objects = list(files_result.values())
+        should_cache = not versions and not prefix
+        if withdirs or should_cache:
+            # 2. Fetch all folders recursively. This is necessary to find all folders,
+            # especially empty ones.
+            folders_task = asyncio.create_task(
+                self._get_all_folders(path, bucket, prefix=prefix)
+            )
+            # 3. Run tasks concurrently and merge results.
+            files_result, folders_result = await asyncio.gather(
+                files_task, folders_task
+            )
         else:
-            all_objects = cacheable_objects
+            files_result = await files_task
+            folders_result = []
+
+        all_objects = list(files_result.values())
+        if should_cache:
+            # Cache files and folders together so later ls calls see both.
+            cacheable_objects = all_objects + folders_result
+            self._get_dirs_and_update_cache(path, cacheable_objects)
+            if withdirs:
+                all_objects = cacheable_objects
+        elif withdirs:
+            all_objects.extend(folders_result)
 
         all_objects.sort(key=lambda o: o["name"])
 
