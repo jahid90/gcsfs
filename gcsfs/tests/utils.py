@@ -54,3 +54,19 @@ def is_real_gcs():
 
     host = _location()
     return host.startswith("https://")
+
+
+def enable_crc32c_checker(monkeypatch):
+    """Provide a google_crc32c-backed crcmod shim when crcmod is not installed."""
+    from types import SimpleNamespace
+
+    import gcsfs.checkers
+
+    if gcsfs.checkers.crcmod is None:
+        import google_crc32c
+
+        monkeypatch.setattr(
+            gcsfs.checkers,
+            "crcmod",
+            SimpleNamespace(Crc=lambda *a, **kw: google_crc32c.Checksum()),
+        )
